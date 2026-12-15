@@ -32,6 +32,7 @@ set_tests_properties(downstream_smoke PROPERTIES TIMEOUT 900)
 
 add_test(NAME count_gate COMMAND ${CMAKE_COMMAND}
   -DTEST_FILE=${CMAKE_BINARY_DIR}/tests/CTestTestfile.cmake
+  -DBUILD_DIR=${CMAKE_BINARY_DIR}
   -DBASELINE_FILE=${CMAKE_CURRENT_SOURCE_DIR}/baseline_count.txt
   -P ${CMAKE_CURRENT_SOURCE_DIR}/count_gate.cmake)
 
