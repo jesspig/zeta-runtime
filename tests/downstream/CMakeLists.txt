@@ -1,0 +1,11 @@
+cmake_minimum_required(VERSION 3.24)
+project(zeta-downstream-smoke LANGUAGES CXX)
+find_package(zeta-runtime REQUIRED)
+add_executable(zeta-downstream-smoke main.cpp)
+target_link_libraries(zeta-downstream-smoke PRIVATE zeta_runtime)
+target_compile_features(zeta-downstream-smoke PRIVATE cxx_std_20)
+if(ZETA_RUNTIME_SANITIZERS)
+  target_compile_options(zeta-downstream-smoke PRIVATE -fsanitize=address,undefined -fno-sanitize-recover=all)
+  target_link_options(zeta-downstream-smoke PRIVATE -fsanitize=address,undefined)
+endif()
+
