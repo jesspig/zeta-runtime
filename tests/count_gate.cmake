@@ -1,15 +1,52 @@
 # Ratchet gate: the registered test count must never drop below the
-# baseline recorded in baseline_count.txt (registered skips are not
-# applicable here: every entry must run).
-if(NOT DEFINED TEST_FILE OR NOT DEFINED BASELINE_FILE)
-  message(FATAL_ERROR "count_gate requires TEST_FILE and BASELINE_FILE")
+# baseline recorded in baseline_count.txt (every registered entry must
+# run; there are no registered skips).
+#
+# Counting is generator-independent. Primary path: ask ctest itself
+# (ctest -N) for the total on the build directory, whose output format
+# does not depend on how add_test lines are spelled in generated
+# CTestTestfile.cmake files (multi-config generators differ there).
+# Fallback path: recursively scan every CTestTestfile.cmake under the
+# build directory, tolerating leading whitespace before add_test.
+if(NOT DEFINED BASELINE_FILE)
+  message(FATAL_ERROR "count_gate requires BASELINE_FILE")
 endif()
-file(STRINGS "${TEST_FILE}" _lines REGEX "^add_test\\(")
-list(LENGTH _lines _count)
+set(_count "")
+set(_method "")
+if(DEFINED BUILD_DIR AND EXISTS "${BUILD_DIR}")
+  set(_ctest "${CMAKE_CTEST_COMMAND}")
+  if(_ctest STREQUAL "")
+    set(_ctest ctest)
+  endif()
+  execute_process(COMMAND "${_ctest}" --test-dir "${BUILD_DIR}" -N
+    RESULT_VARIABLE _res OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
+  if(_res EQUAL 0 AND _out MATCHES "Total Tests:[ ]*([0-9]+)")
+    set(_count "${CMAKE_MATCH_1}")
+    set(_method "ctest -N")
+  endif()
+endif()
+if(_count STREQUAL "")
+  set(_files "")
+  if(DEFINED TEST_FILE AND EXISTS "${TEST_FILE}")
+    list(APPEND _files "${TEST_FILE}")
+  endif()
+  if(DEFINED BUILD_DIR AND EXISTS "${BUILD_DIR}")
+    file(GLOB_RECURSE _found LIST_DIRECTORIES false "${BUILD_DIR}/CTestTestfile.cmake")
+    list(APPEND _files ${_found})
+  endif()
+  list(REMOVE_DUPLICATES _files)
+  set(_count 0)
+  foreach(_f IN LISTS _files)
+    file(STRINGS "${_f}" _lines REGEX "^[ \t]*add_test[ \t]*\\(")
+    list(LENGTH _lines _n)
+    math(EXPR _count "${_count} + ${_n}")
+  endforeach()
+  set(_method "CTestTestfile scan")
+endif()
 file(STRINGS "${BASELINE_FILE}" _baseline_lines)
 list(GET _baseline_lines 0 _baseline)
 string(STRIP "${_baseline}" _baseline)
-message(STATUS "registered tests: ${_count}, baseline: ${_baseline}")
+message(STATUS "registered tests: ${_count} (via ${_method}), baseline: ${_baseline}")
 if(_count LESS _baseline)
   message(FATAL_ERROR "test count regressed below baseline")
 endif()
