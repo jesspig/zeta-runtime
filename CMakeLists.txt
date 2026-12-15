@@ -32,7 +32,7 @@ target_include_directories(zeta_runtime PUBLIC
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 target_compile_features(zeta_runtime PUBLIC cxx_std_20)
-set_target_properties(zeta_runtime PROPERTIES CXX_EXTENSIONS OFF OUTPUT_NAME zeta_runtime)
+set_target_properties(zeta_runtime PROPERTIES CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON OUTPUT_NAME zeta_runtime)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(zeta_runtime PRIVATE -Wall -Wextra -Wpedantic)
