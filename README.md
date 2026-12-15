@@ -2,7 +2,7 @@
 
 **运行时内核**：零依赖运行时内核：统一值模型与自研 JSON、Fiber 生命周期与逆操作回滚、协效应反应式启停、线程池执行器与显式取消检查点、最小日志门面与 Unicode 宽度表。
 
-> 状态：初始化阶段，尚无可构建发布物。本仓为独立仓库，由主仓在验收后以 Git submodule 钉版引入组装；执行计划与任务分解以本仓任务文档维护。
+> 状态：运行时内核已实现且全量测试通过，待维护者审查后钉版发布首个标签。本仓为独立仓库，由主仓以 Git submodule 钉版引入组装。
 
 ## 功能
 
@@ -26,15 +26,20 @@ target_link_libraries(your_target PRIVATE zeta_runtime)
 
 ## 构建与测试
 
-CMake presets 由 bootstrap 任务建立；目标命令如下，建成后以 preset 为准：
+CMake presets 已建立（dev/release/asan/fuzz，均为 Ninja + clang++）：
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
-cmake --build build
-ctest --test-dir build --output-on-failure
+cmake --preset dev
+cmake --build --preset dev
+ctest --preset dev --output-on-failure
+
+# 消毒剂构建（ASan + UBSan）
+cmake --preset asan
+cmake --build --preset asan
+ctest --preset asan --output-on-failure
 ```
 
-- 跑单个测试：`ctest --test-dir build -R <pattern>`
+- 跑单个测试：`ctest --preset dev -R <pattern> --output-on-failure`
 - 质量门：测试计数棘轮（只增不减、零未登记跳过）、ASan/UBSan 构建常绿。
 
 ## 依赖关系
