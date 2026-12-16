@@ -1,5 +1,6 @@
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <string>
 #include <vector>
 
@@ -301,6 +302,126 @@ int main() {
     CHECK(!reached_second);
     CHECK(iter_closed);
     (void)old_dispose_kind;
+  }
+
+  // 组件尚未返回时，根读取仍能访问当前提供的绑定。
+  {
+    FiberSystem sys;
+    auto source = base_spec("published");
+    source.provide = {svc};
+    auto provider = sys.create(source).fiber;
+    CHECK(!provider->refresh());
+    std::promise<void> entered, release;
+    auto gate = release.get_future();
+    auto sink = base_spec("blocked");
+    sink.inject = {svc};
+    sink.apply = [&](FiberContext&, const auto&) {
+      entered.set_value();
+      gate.wait();
+      return Effect::noop();
+    };
+    auto consumer = sys.create(sink).fiber;
+    auto load = std::async(std::launch::async, [&] { return consumer->refresh(); });
+    CHECK(entered.get_future().wait_for(2s) == std::future_status::ready);
+    auto read = std::async(std::launch::async, [&] {
+      auto impl = sys.committed_for(svc, sys.default_realm());
+      return impl && impl->check() && impl->value == Value::string(svc.name);
+    });
+    CHECK(read.wait_for(1s) == std::future_status::ready);
+    release.set_value();
+    CHECK(read.get());
+    CHECK(!load.get());
+  }
+
+  // 尚未提交的首轮异步加载不占用 guard，重载期间保留旧视图。
+  {
+    FiberSystem sys;
+    auto source = base_spec("changing");
+    source.provide = {svc};
+    source.auto_provide = false;
+    source.config = Value::i64(1);
+    source.apply = [&](FiberContext& ctx, const auto& config) {
+      CHECK(ctx.provide(svc, *config).ok());
+      return Effect::noop();
+    };
+    auto provider = sys.create(source).fiber;
+    CHECK(!provider->refresh());
+    std::promise<void> entered, release;
+    auto gate = release.get_future();
+    std::vector<Value> reads;
+    auto sink = base_spec("loading");
+    sink.inject = {svc};
+    sink.async_apply = [&](FiberContext& ctx, const auto&) {
+      reads.push_back(ctx.get(svc));
+      if (reads.size() == 1) {
+        std::promise<Effect> first;
+        first.set_value(Effect::noop());
+        return first.get_future();
+      }
+      return std::async(std::launch::async, [&] {
+        entered.set_value();
+        gate.wait();
+        reads.push_back(ctx.get(svc));
+        return Effect::noop();
+      });
+    };
+    auto consumer = sys.create(sink).fiber;
+    CHECK(!consumer->refresh());
+    CHECK_EQ(consumer->kind(), Kind::Loading);
+    CHECK_EQ(provider->dependents_count(), 0u);
+    CHECK(!provider->update(Value::i64(2)));
+    CHECK(entered.get_future().wait_for(2s) == std::future_status::ready);
+    CHECK_EQ(consumer->kind(), Kind::Loading);
+    CHECK_EQ(sys.committed_for(svc, sys.default_realm())->value, Value::i64(2));
+    CHECK(sys.diagnostics().empty());
+    CHECK(err_contains(sys.drain(5).error, "FIBER_DRAIN_TIMEOUT"));
+    release.set_value();
+    CHECK(sys.drain().ok());
+    CHECK((reads == std::vector<Value>{Value::i64(1), Value::i64(1), Value::i64(1)}));
+    CHECK_EQ(consumer->kind(), Kind::Active);
+    CHECK_EQ(provider->dependents_count(), 1u);
+    CHECK_EQ(view_get(consumer->state().committed, svc)->value, Value::i64(2));
+  }
+
+  // 加载尚未完成时移除，仍需执行返回的清理并上报错误。
+  {
+    FiberSystem sys;
+    std::promise<Effect> completion;
+    auto spec = base_spec("cancel-load");
+    spec.async_apply = [&](FiberContext&, const auto&) { return completion.get_future(); };
+    auto fiber = sys.create(spec).fiber;
+    CHECK(!fiber->refresh());
+    CHECK(!fiber->remove());
+    int disposed = 0;
+    completion.set_value(Effect::disposer([&]() -> std::optional<EffectError> {
+      ++disposed;
+      return make_effect_error("late-dispose");
+    }));
+    CHECK(err_contains(sys.drain().error, "late-dispose"));
+    CHECK_EQ(disposed, 1);
+    CHECK_EQ(fiber->kind(), Kind::Disposed);
+    CHECK_EQ(sys.fibers_size(), 0u);
+  }
+
+  // 加载中的更新按到达顺序执行，每一轮完成后才能启动下一轮。
+  {
+    FiberSystem sys;
+    auto spec = base_spec("queued-updates");
+    spec.config = Value::i64(1);
+    std::vector<Value> applied;
+    spec.async_apply = [&](FiberContext&, const auto& config) {
+      applied.push_back(*config);
+      std::promise<Effect> result;
+      result.set_value(Effect::noop());
+      return result.get_future();
+    };
+    auto fiber = sys.create(spec).fiber;
+    CHECK(!fiber->refresh());
+    CHECK(!fiber->update(Value::i64(2)));
+    CHECK(!fiber->update(Value::i64(3)));
+    CHECK(sys.drain().ok());
+    CHECK((applied == std::vector<Value>{Value::i64(1), Value::i64(2), Value::i64(3)}));
+    CHECK_EQ(fiber->revision(), 2u);
   }
 
   // guard 超时诊断：provider update 时 consumer 未去活 -> 记录诊断并有界完成
