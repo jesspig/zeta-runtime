@@ -105,12 +105,21 @@ int main() {
   roundtrip(Value::array({Value::i64(1), Value::object({{"k", Value::string("v")}})}));
   roundtrip(Value::object({{"z", Value::array({})}, {"a", Value::object({})}}));
 
-  // Non-finite doubles cannot serialize
-  CHECK(!serialize_json(Value::f64(std::numeric_limits<double>::infinity())).ok());
-  CHECK(!serialize_json(Value::f64(std::numeric_limits<double>::quiet_NaN())).ok());
-  auto badser = serialize_json(Value::array({Value::f64(std::numeric_limits<double>::infinity())}));
-  CHECK(badser.error.has_value());
-  if (badser.error) CHECK_EQ(badser.error->code, JsonErrorCode::UnserializableValue);
+  // R20 (JS converge): non-finite doubles serialize as null, like JSON.stringify
+  CHECK_EQ(renders(Value::f64(std::numeric_limits<double>::infinity())), std::string("null"));
+  CHECK_EQ(renders(Value::f64(std::numeric_limits<double>::quiet_NaN())), std::string("null"));
+  CHECK_EQ(renders(Value::array({Value::f64(std::numeric_limits<double>::infinity())})), std::string("[null]"));
+  // R20: lone surrogate escapes are accepted and carried as WTF-8 bytes
+  {
+    auto r = parse_json("\"\\ud83d\"");
+    CHECK(r.ok());
+    if (r.ok()) {
+      CHECK_EQ(*r.value->as_string(), std::string("\xed\xa0\xbd", 3));
+      roundtrip(*r.value);
+    }
+    auto low = parse_json("\"\\ude00\"");
+    CHECK(low.ok());
+  }
 
   // Structured errors: code plus offset, never a crash, never ok
   auto expect_error = [&](std::string_view in, JsonErrorCode code) {
@@ -128,13 +137,13 @@ int main() {
   expect_error("-", JsonErrorCode::InvalidNumber);
   expect_error("1.", JsonErrorCode::InvalidNumber);
   expect_error("1e", JsonErrorCode::InvalidNumber);
-  expect_error("1e9999", JsonErrorCode::NumberOutOfRange);
-  expect_error("18446744073709551616", JsonErrorCode::NumberOutOfRange);
-  expect_error("-9223372036854775809", JsonErrorCode::NumberOutOfRange);
+  // R20 (JS converge): overflow magnitudes become f64 instead of errors
+  CHECK(parses_to("1e999", Value::f64(std::numeric_limits<double>::infinity())));
+  CHECK(parses_to("1e-9999", Value::f64(0.0)));
+  CHECK(parses_to("18446744073709551616", Value::f64(18446744073709551616.0)));
+  CHECK(parses_to("-9223372036854775809", Value::f64(-9223372036854775808.0)));
   expect_error("\"unterminated", JsonErrorCode::UnexpectedEnd);
   expect_error("\"bad\\xescape\"", JsonErrorCode::InvalidEscape);
-  expect_error("\"\\ud83d\"", JsonErrorCode::LoneSurrogate);
-  expect_error("\"\\ude00\"", JsonErrorCode::LoneSurrogate);
   expect_error("\"\\u00zz\"", JsonErrorCode::InvalidUnicodeEscape);
   expect_error(std::string("\"a") + char(1) + "b\"", JsonErrorCode::ControlCharacterInString);
   expect_error(std::string("\"") + char(0xFF) + "\"", JsonErrorCode::InvalidUtf8);
@@ -162,6 +171,15 @@ int main() {
     auto r = parse_json(deep);
     CHECK(!r.ok());
     if (r.error) CHECK_EQ(r.error->code, JsonErrorCode::DepthExceeded);
+  }
+
+  // R21: duplicate keys smuggled past the factory (raw mutation) fail serialization
+  {
+    auto dup = Value::object({{"a", Value::i64(1)}});
+    dup.as_object_mut()->push_back({"a", Value::i64(2)});
+    auto r = serialize_json(dup);
+    CHECK(!r.ok());
+    if (r.error) CHECK_EQ(r.error->code, JsonErrorCode::UnserializableValue);
   }
 
   // Invalid UTF-8 inside a serialized string is a structured error

@@ -104,8 +104,53 @@ int main() {
     gate.release();
     CHECK(wait_status(h, TaskStatus::Cancelled));
     CHECK_EQ(observed.load(), 1);
-    CHECK_EQ(h.future().get(), 7);  // value still delivered, status reports cancellation
+    // R17 unified outlet: cancelled tasks never deliver a value
+    bool threw_cancelled = false;
+    try { (void)h.future().get(); } catch (const CancelledError&) { threw_cancelled = true; }
+    CHECK(threw_cancelled);
     pool.shutdown();
+  }
+
+  // R17: value returned after cancellation (no checkpoint) is discarded;
+  // throwing CancelledError maps to Cancelled, not Failed
+  {
+    ThreadPoolExecutor pool(1);
+    Gate gate;
+    auto h = pool.submit([&](const CancellationToken&) { gate.enter(); return 7; });
+    CHECK(gate.wait_entered());
+    CHECK(h.cancel());
+    gate.release();
+    CHECK(wait_status(h, TaskStatus::Cancelled));
+    bool threw = false;
+    try { (void)h.future().get(); } catch (const CancelledError&) { threw = true; }
+    CHECK(threw);
+    auto h2 = pool.submit([](const CancellationToken&) -> int { throw CancelledError{}; });
+    CHECK(wait_status(h2, TaskStatus::Cancelled));
+    pool.shutdown();
+  }
+
+  // R17: shutdown cancels not-yet-started tasks (bodies never run)
+  {
+    ThreadPoolExecutor pool(1);
+    Gate gate;
+    auto h1 = pool.submit([&](const CancellationToken&) { gate.enter(); return 1; });
+    CHECK(gate.wait_entered());
+    std::atomic<bool> ran{false};
+    auto h2 = pool.submit([&](const CancellationToken&) { ran.store(true); return 2; });
+    std::thread shutdown_thread([&] { pool.shutdown(); });
+    {
+      const auto deadline = std::chrono::steady_clock::now() + 10s;
+      while (!pool.is_shutdown() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(1ms);
+      }
+      CHECK(pool.is_shutdown());
+    }
+    gate.release();
+    shutdown_thread.join();
+    CHECK(wait_status(h1, TaskStatus::Completed));
+    CHECK(wait_status(h2, TaskStatus::Cancelled));
+    CHECK(!ran.load());
+    CHECK_EQ(pool.pending_count(), std::size_t(0));
   }
 
   // Standalone token checkpoint semantics

@@ -134,7 +134,7 @@ Decoded decode_one(std::string_view s, std::size_t pos) {
   }
   const bool overlong = (len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) ||
                         (len == 4 && cp < 0x10000);
-  if (overlong || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+  if (overlong || cp > 0x10FFFF) {  // surrogate code points count width 1 (R20)
     return {0, 1, false};
   }
   return {cp, len, true};

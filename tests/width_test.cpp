@@ -63,6 +63,10 @@ int main() {
     CHECK_EQ(r.invalid_bytes, std::size_t(0));
   }
 
+  // Lone-surrogate WTF-8 bytes count as one column with no invalid bytes (R20)
+  CHECK_EQ(string_width("\xed\xa0\xbd").columns, std::size_t(1));
+  CHECK_EQ(string_width("\xed\xa0\xbd").invalid_bytes, std::size_t(0));
+
   // Boundary codepoints around wide ranges
   CHECK_EQ(codepoint_width(char32_t(0x9FFF)), 2);
   CHECK_EQ(codepoint_width(char32_t(0x3040)), 1);

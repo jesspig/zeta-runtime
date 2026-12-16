@@ -2,12 +2,23 @@
 
 // Self-written JSON parser and serializer (IF-01). Failures return a
 // structured error carrying a byte offset, line and column; no exception
-// crosses this interface. Bytes values use the reserved single-key
-// object form {"$bytes": "<base64>"}. A genuine object of that shape is
-// escaped on output with a counting $object marker, so every Value
-// round-trips variant-exactly. Integers
-// use the DR-03 calibre: a serialized u64 inside the i64 range parses
-// back as i64, because JSON text carries no variant tag for integers.
+// crosses this interface.
+//
+// Translation-audit notes (R19/R20):
+// - The $bytes/$object forms are a C++-side representation extension for
+//   the Bytes variant (JS has no bytes value; a parsed {"$bytes": ...}
+//   object there stays a plain object). Genuine objects of that shape
+//   are escaped on output with a counting $object marker.
+// - JS number/stringify edges converge: overflow magnitudes parse to
+//   f64 (+/-Infinity or rounded double), non-finite doubles serialize
+//   as null, lone-surrogate escapes are accepted as WTF-8 payloads and
+//   re-emitted as escapes. NumberOutOfRange/LoneSurrogate codes remain
+//   in the enum for compatibility but are no longer produced.
+// - Registered deviation: nesting is capped (256) for stack safety;
+//   JS imposes no fixed cap.
+// - Integers use the DR-03 calibre (see value.hpp): a serialized u64
+//   inside the i64 range parses back as i64; numeric equality compares
+//   by normalized value.
 
 #include <cstddef>
 #include <optional>

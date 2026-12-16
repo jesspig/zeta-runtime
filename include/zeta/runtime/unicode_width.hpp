@@ -1,6 +1,8 @@
 #pragma once
 
 // Self-written Unicode terminal-width table (IF-04 width query).
+// EXTENSION API (R22): no counterpart in the TS cordis/events surface;
+// C++-side addition for terminal consumers.
 // codepoint_width returns 0 for control and combining characters,
 // 2 for wide and fullwidth codepoints, and 1 otherwise. string_width
 // decodes UTF-8 and counts each invalid byte as one column while

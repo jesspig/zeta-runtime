@@ -4,6 +4,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <system_error>
 
@@ -42,7 +43,9 @@ bool decode_utf8_at(std::string_view s, std::size_t pos, char32_t& cp,
   }
   const bool overlong = (len == 2 && value < 0x80) || (len == 3 && value < 0x800) ||
                         (len == 4 && value < 0x10000);
-  if (overlong || value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF)) return false;
+  // Surrogate code points are accepted (WTF-8 payloads, R20): JS strings
+  // are UTF-16 and lone surrogates survive a parse/stringify round trip.
+  if (overlong || value > 0x10FFFF) return false;
   cp = value;
   length = len;
   return true;
@@ -199,19 +202,22 @@ struct Parser {
             std::uint32_t cp = 0;
             if (!parse_hex4(cp)) return false;
             if (cp >= 0xD800 && cp <= 0xDBFF) {
-              if (pos + 1 >= input.size() || input[pos] != 92 || input[pos + 1] != 117) {
-                return fail(JsonErrorCode::LoneSurrogate, escape_pos, "lone high surrogate");
+              // Proper pair combines; a lone high surrogate is carried as
+              // WTF-8 (R20 JS converge) instead of being rejected.
+              const bool has_pair = pos + 1 < input.size() && input[pos] == 92 && input[pos + 1] == 117;
+              if (has_pair) {
+                const std::size_t save = pos;
+                pos += 2;
+                std::uint32_t low = 0;
+                if (parse_hex4(low) && low >= 0xDC00 && low <= 0xDFFF) {
+                  cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+                } else {
+                  pos = save;
+                  if (error) error.reset();
+                }
               }
-              pos += 2;
-              std::uint32_t low = 0;
-              if (!parse_hex4(low)) return false;
-              if (low < 0xDC00 || low > 0xDFFF) {
-                return fail(JsonErrorCode::LoneSurrogate, escape_pos, "lone high surrogate");
-              }
-              cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
-            } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
-              return fail(JsonErrorCode::LoneSurrogate, escape_pos, "lone low surrogate");
             }
+            (void)escape_pos;
             append_utf8(out, cp);
             break;
           }
@@ -276,7 +282,10 @@ struct Parser {
       double v = 0;
       const auto res = std::from_chars(text.data(), text.data() + text.size(), v);
       if (res.ec == std::errc::result_out_of_range) {
-        return fail(JsonErrorCode::NumberOutOfRange, start, "number out of range");
+        // R20 JS converge: overflow becomes +/-Infinity, underflow 0.
+        const double fallback = std::strtod(std::string(text).c_str(), nullptr);
+        out = Value::f64(fallback);
+        return true;
       }
       if (res.ec != std::errc() || res.ptr != text.data() + text.size()) {
         return fail(JsonErrorCode::InvalidNumber, start, "invalid number");
@@ -288,13 +297,18 @@ struct Parser {
     std::uint64_t magnitude = 0;
     const auto res = std::from_chars(digits.data(), digits.data() + digits.size(), magnitude);
     if (res.ec == std::errc::result_out_of_range) {
-      return fail(JsonErrorCode::NumberOutOfRange, start, "integer out of range");
+      // R20 JS converge: integers beyond u64 round to the nearest double.
+      const double fallback = std::strtod(std::string(text).c_str(), nullptr);
+      out = Value::f64(fallback);
+      return true;
     }
     if (res.ec != std::errc()) return fail(JsonErrorCode::InvalidNumber, start, "invalid number");
     if (negative) {
       constexpr std::uint64_t kMinMagnitude = std::uint64_t(9223372036854775808ULL);
       if (magnitude > kMinMagnitude) {
-        return fail(JsonErrorCode::NumberOutOfRange, start, "integer out of range");
+        const double fallback = std::strtod(std::string(text).c_str(), nullptr);
+        out = Value::f64(fallback);
+        return true;
       }
       if (magnitude == kMinMagnitude) {
         out = Value::i64(std::numeric_limits<std::int64_t>::min());
@@ -449,7 +463,13 @@ bool append_escaped_string(const std::string& s, std::string& out, JsonError& er
       error = make_error(JsonErrorCode::InvalidUtf8, i, "invalid UTF-8 in string");
       return false;
     }
-    out.append(s, i, length);
+    if (cp >= 0xD800 && cp <= 0xDFFF) {
+      char buf[8];
+      std::snprintf(buf, sizeof(buf), "\\u%04x", unsigned(cp));
+      out += buf;
+    } else {
+      out.append(s, i, length);
+    }
     i += length;
   }
   return true;
@@ -479,9 +499,9 @@ bool append_value(const Value& value, std::string& out, JsonError& error,
     case ValueType::F64: {
       const double d = *value.as_f64();
       if (!std::isfinite(d)) {
-        error = make_error(JsonErrorCode::UnserializableValue, out.size(),
-                           "non-finite numbers are not representable in JSON");
-        return false;
+        // R20 JS converge: JSON.stringify(NaN/Infinity) is "null".
+        out += "null";
+        return true;
       }
       std::array<char, 64> buf{};
       const auto res = std::to_chars(buf.data(), buf.data() + buf.size(), d);
@@ -521,6 +541,20 @@ bool append_value(const Value& value, std::string& out, JsonError& error,
       return true;
     }
     case ValueType::Object: {
+      // R21: duplicate keys reachable only via raw mutation are rejected;
+      // construction and parsing already dedupe like JS objects.
+      {
+        const auto& entries = *value.as_object();
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+          for (std::size_t j = i + 1; j < entries.size(); ++j) {
+            if (entries[i].first == entries[j].first) {
+              error = make_error(JsonErrorCode::UnserializableValue, out.size(),
+                                 "duplicate object key");
+              return false;
+            }
+          }
+        }
+      }
       // Escape objects whose plain form would be read back as Bytes (or as
       // an escaped object) so every Value round-trips variant-exactly.
       {
