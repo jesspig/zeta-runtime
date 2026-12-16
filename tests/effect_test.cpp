@@ -8,6 +8,8 @@
 #include "test_framework.hpp"
 #include "zeta/runtime/effect.hpp"
 
+#include <thread>
+
 using namespace zeta::runtime;
 using namespace std::chrono_literals;
 
