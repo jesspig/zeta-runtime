@@ -19,6 +19,9 @@ zeta_runtime_add_test(json_corpus json_corpus_test.cpp)
 zeta_runtime_add_test(fiber fiber_test.cpp)
 zeta_runtime_add_test(executor executor_test.cpp)
 zeta_runtime_add_test(log log_test.cpp)
+zeta_runtime_add_test(effect effect_test.cpp)
+zeta_runtime_add_test(reflect reflect_test.cpp)
+zeta_runtime_add_test(events events_test.cpp)
 
 add_test(NAME downstream_smoke COMMAND ${CMAKE_COMMAND}
   -DSOURCE_DIR=${CMAKE_SOURCE_DIR}

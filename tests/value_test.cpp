@@ -24,13 +24,21 @@ int main() {
   CHECK_EQ(Value::u64(std::numeric_limits<std::uint64_t>::max()).as_u64(),
            std::optional<std::uint64_t>(std::numeric_limits<std::uint64_t>::max()));
   CHECK(!Value::i64(1).as_u64().has_value());
-  CHECK(!Value::u64(1).as_i64().has_value());
-  CHECK(Value::i64(1) != Value::u64(1));
+  // R18: u64 factory normalizes in-i64-range values to the i64 variant
+  CHECK_EQ(Value::u64(1).type(), ValueType::I64);
+  CHECK_EQ(Value::u64(1).as_i64(), std::optional<std::int64_t>(1));
+  CHECK(Value::i64(1) == Value::u64(1));
+  CHECK_EQ(Value::u64(std::numeric_limits<std::uint64_t>::max()).type(), ValueType::U64);
+  CHECK(Value::u64(std::numeric_limits<std::uint64_t>::max()) != Value::i64(-1));
 
   // Floats
   CHECK_EQ(Value::f64(1.5).as_f64(), std::optional<double>(1.5));
   CHECK_EQ(Value::f64(-0.0).as_f64(), std::optional<double>(-0.0));
-  CHECK(Value::f64(2.0) != Value::i64(2));
+  // R18: numeric equality compares by normalized mathematical value
+  CHECK(Value::f64(2.0) == Value::i64(2));
+  CHECK(Value::f64(2.5) != Value::i64(2));
+  CHECK(Value::f64(2.0) == Value::u64(2));
+  CHECK(Value::i64(-3) != Value::f64(3.0));
 
   // Strings and bytes are distinct variants
   CHECK_EQ(*Value::string("hi").as_string(), std::string("hi"));
@@ -57,6 +65,13 @@ int main() {
   CHECK(!obj.erase("a"));
   CHECK(obj.find("a") == nullptr);
   CHECK(!Value::i64(1).set("x", Value::null()));
+  // R21: object construction dedupes like a JS object (last wins, first slot)
+  {
+    auto dup = Value::object({{"a", Value::i64(1)}, {"b", Value::i64(9)}, {"a", Value::i64(2)}});
+    CHECK_EQ(dup.as_object()->size(), std::size_t(2));
+    CHECK_EQ(dup.as_object()->at(0).first, std::string("a"));
+    CHECK_EQ(dup.find("a")->as_i64(), std::optional<std::int64_t>(2));
+  }
 
   // Deep copy independence: mutating the copy leaves the source alone
   Value original = Value::object({

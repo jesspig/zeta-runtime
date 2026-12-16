@@ -1,6 +1,8 @@
 #pragma once
 
-// Minimal structured log facade (IF-04). Every record carries a level, a
+// Minimal structured log facade (IF-04). EXTENSION API (R22): the TS
+// cordis/events surface has no log facade; this is a C++-side addition,
+// not a translation of a TS module. Every record carries a level, a
 // category, a message and structured Value fields; there is no bare
 // free-form output path. Sinks are pluggable and thread-safe.
 

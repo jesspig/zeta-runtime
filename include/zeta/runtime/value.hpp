@@ -1,12 +1,14 @@
 #pragma once
 
 // zeta-runtime unified value model (IF-01). Original implementation,
-// standard library only. Numeric calibre is defined here once (DR-03):
-// integers are signed 64-bit when they fit, unsigned 64-bit otherwise,
-// and non-integer JSON numbers are double. Accessors are strict:
-// they never convert between variants.
+// standard library only. Numeric calibre is defined here once (DR-03,
+// translation-audit R18): the u64 factory normalizes values inside the
+// i64 range to the i64 variant, JSON parsing applies the same calibre,
+// and numeric equality compares by normalized mathematical value across
+// i64/u64/f64 (1 == 1.0, as in JS). Typed accessors remain strict.
 
 #include <cstdint>
+#include <cmath>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -29,7 +31,15 @@ class Value {
   static Value null() { return Value{}; }
   static Value boolean(bool v) { Value r; r.data_ = v; return r; }
   static Value i64(std::int64_t v) { Value r; r.data_ = v; return r; }
-  static Value u64(std::uint64_t v) { Value r; r.data_ = v; return r; }
+  static Value u64(std::uint64_t v) {
+    Value r;
+    if (v <= std::uint64_t(9223372036854775807ULL)) {
+      r.data_ = static_cast<std::int64_t>(v);
+    } else {
+      r.data_ = v;
+    }
+    return r;
+  }
   static Value f64(double v) { Value r; r.data_ = v; return r; }
   static Value string(std::string v) { Value r; r.data_ = std::move(v); return r; }
   static Value bytes(Bytes v) { Value r; r.data_ = std::move(v); return r; }
@@ -37,7 +47,26 @@ class Value {
     return bytes(Bytes(v.begin(), v.end()));
   }
   static Value array(Array v) { Value r; r.data_ = std::move(v); return r; }
-  static Value object(Object v) { Value r; r.data_ = std::move(v); return r; }
+  // Construction dedupes keys like a JS object: last value wins, the key
+  // keeps its first position (R21).
+  static Value object(Object v) {
+    Object deduped;
+    deduped.reserve(v.size());
+    for (auto& kv : v) {
+      bool replaced = false;
+      for (auto& existing : deduped) {
+        if (existing.first == kv.first) {
+          existing.second = std::move(kv.second);
+          replaced = true;
+          break;
+        }
+      }
+      if (!replaced) deduped.push_back(std::move(kv));
+    }
+    Value r;
+    r.data_ = std::move(deduped);
+    return r;
+  }
 
   ValueType type() const {
     switch (data_.index()) {
@@ -130,7 +159,45 @@ class Value {
     }
   }
 
-  bool operator==(const Value& other) const { return data_ == other.data_; }
+  bool operator==(const Value& other) const {
+    if (is_number() && other.is_number()) return numeric_equal(other);
+    return data_ == other.data_;
+  }
+  bool numeric_equal(const Value& other) const {
+    const bool this_float = is_f64();
+    const bool other_float = other.is_f64();
+    if (this_float && other_float) return as_f64() == other.as_f64();
+    if (!this_float && !other_float) {
+      if (is_u64() || other.is_u64()) {
+        const auto to_u64 = [](const Value& v, bool& negative) {
+          if (v.is_u64()) { negative = false; return *v.as_u64(); }
+          const std::int64_t s = *v.as_i64();
+          negative = s < 0;
+          return negative ? std::uint64_t(0) : std::uint64_t(s);
+        };
+        bool neg_a = false;
+        bool neg_b = false;
+        const std::uint64_t a = to_u64(*this, neg_a);
+        const std::uint64_t b = to_u64(other, neg_b);
+        if (neg_a || neg_b) {
+          if (neg_a != neg_b) return false;
+          return as_i64() == other.as_i64();
+        }
+        return a == b;
+      }
+      return as_i64() == other.as_i64();
+    }
+    const double f = this_float ? *as_f64() : *other.as_f64();
+    const Value& integer = this_float ? other : *this;
+    if (!std::isfinite(f) || std::trunc(f) != f) return false;
+    if (integer.is_u64()) {
+      if (f < 9223372036854775808.0) return false;
+      return static_cast<std::uint64_t>(f) == *integer.as_u64();
+    }
+    const std::int64_t iv = *integer.as_i64();
+    if (f < -9223372036854775808.0 || f >= 9223372036854775808.0) return false;
+    return static_cast<std::int64_t>(f) == iv;
+  }
   bool operator!=(const Value& other) const { return !(*this == other); }
 
  private:

@@ -1,10 +1,16 @@
 #pragma once
 
-// Thread pool executor with cooperative cancellation (IF-03). A task
-// receives its CancellationToken and polls checkpoint(); cancelling a
-// pending task prevents its body from running, cancelling a running
-// task is observed at the next checkpoint. Cancellation is idempotent.
-// There is no implicit preemption of uncooperative tasks.
+// Thread pool executor with cooperative cancellation (IF-03).
+// Cancellation contract (R17, unified): once cancellation is requested
+// the task outcome is always Cancelled/CancelledError -- a pending task
+// never runs its body, and a running task that returns or throws after
+// cancellation has its value/exception discarded in favour of
+// CancelledError. A task throwing CancelledError itself also ends
+// Cancelled. shutdown() cancels every not-yet-started task (running
+// tasks finish under the same rule); submissions after shutdown are
+// Failed. Cancellation is idempotent; there is no preemption.
+// ThreadPoolExecutor itself is a C++-side extension (R16/R22): the TS
+// surface declares ExecuteFn only (see effect.hpp ExecuteFn).
 
 #include <atomic>
 #include <condition_variable>
@@ -122,28 +128,28 @@ class ThreadPoolExecutor {
     std::shared_future<R> future = promise->get_future().share();
     auto status = std::make_shared<std::atomic<TaskStatus>>(TaskStatus::Pending);
     auto job = [promise, status, token, fn = std::forward<F>(fn), this]() mutable {
-      if (token.cancelled()) {
+      const auto finish_cancelled = [&]() {
         status->store(TaskStatus::Cancelled);
-        promise->set_exception(std::make_exception_ptr(CancelledError{}));
-        return;
-      }
+        try { promise->set_exception(std::make_exception_ptr(CancelledError{})); } catch (...) {}
+      };
+      if (token.cancelled() || shutdown_.load()) { finish_cancelled(); return; }
       status->store(TaskStatus::Running);
       try {
         if constexpr (std::is_void_v<R>) {
           fn(token);
-          if (token.cancelled()) {
-            status->store(TaskStatus::Cancelled);
-        } else {
-            status->store(TaskStatus::Completed);
-          }
+          if (token.cancelled()) { finish_cancelled(); return; }
+          status->store(TaskStatus::Completed);
           promise->set_value();
         } else {
           R value = fn(token);
-          status->store(token.cancelled() ? TaskStatus::Cancelled
-                                          : TaskStatus::Completed);
+          if (token.cancelled()) { finish_cancelled(); return; }
+          status->store(TaskStatus::Completed);
           promise->set_value(std::move(value));
         }
+      } catch (const CancelledError&) {
+        finish_cancelled();
       } catch (...) {
+        if (token.cancelled()) { finish_cancelled(); return; }
         status->store(TaskStatus::Failed);
         try { promise->set_exception(std::current_exception()); } catch (...) {}
       }

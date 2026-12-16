@@ -20,6 +20,9 @@ add_library(zeta_runtime
   src/fiber.cpp
   src/executor.cpp
   src/log.cpp
+  src/effect.cpp
+  src/reflect.cpp
+  src/events.cpp
 )
 if(ZETA_RUNTIME_SANITIZERS)
   add_compile_options(-fsanitize=address,undefined -fno-sanitize-recover=all)

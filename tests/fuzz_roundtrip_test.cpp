@@ -107,7 +107,12 @@ int main() {
     if (!rendered.ok()) continue;
     auto reparsed = parse_json(*rendered.text);
     CHECK(reparsed.ok());
-    if (reparsed.ok()) CHECK_EQ(*reparsed.value, *parsed.value);
+    if (!reparsed.ok()) continue;
+    // R20 converge: non-finite numbers serialize to null (JS lossy), so the
+    // invariant is idempotence after one round trip, not strict equality.
+    auto rendered2 = serialize_json(*reparsed.value);
+    CHECK(rendered2.ok());
+    if (rendered2.ok()) CHECK_EQ(*rendered2.text, *rendered.text);
   }
 
   return zrtest::finish();

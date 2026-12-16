@@ -1,3 +1,5 @@
+#include <atomic>
+#include <chrono>
 #include <string>
 #include <vector>
 
@@ -5,343 +7,511 @@
 #include "zeta/runtime/fiber.hpp"
 
 using namespace zeta::runtime;
+using namespace std::chrono_literals;
 
 namespace {
-struct Recorder {
-  std::vector<std::string> log;
-  std::vector<std::string> applies;
-  int activations = 0;
-};
-
-FiberSpec make_spec(const std::string& name, std::vector<Requirement> reqs,
-                    Recorder& rec, std::vector<std::string> effect_labels) {
-  FiberSpec spec;
-  spec.name = name;
-  spec.requirements = std::move(reqs);
-  spec.on_activate = [&rec, labels = std::move(effect_labels)](FiberContext& ctx) {
-    ++rec.activations;
-    rec.log.push_back("activate:" + ctx.fiber_name());
-    for (const auto& label : labels) {
-      const std::string item = label;
-      ctx.effect(item,
-                 [&rec, item] { rec.applies.push_back(item); rec.log.push_back("+" + item); return true; },
-                 [&rec, item] { rec.log.push_back("-" + item); return true; });
-    }
-  };
-  return spec;
+using Kind = LifecycleState::Kind;
+FiberSpec base_spec(const std::string& uid) { FiberSpec s; s.uid = uid; return s; }
+bool err_contains(const std::optional<EffectError>& err, const std::string& needle) {
+  if (!err) return false;
+  for (const auto& msg : flatten_effect_errors(*err)) if (msg.find(needle) != std::string::npos) return true;
+  return false;
 }
-
-FiberState state_of(Runtime& rt, FiberId id) { return rt.fiber_info(id)->state; }
+struct DivertState {
+  Fiber* fiber = nullptr;
+  bool* divert = nullptr;
+  bool* reached_second = nullptr;
+  bool* closed_flag = nullptr;
+  std::vector<std::string>* log = nullptr;
+};
+struct DivertIter : EffectIterator {
+  std::shared_ptr<DivertState> st;
+  int step = 0;
+  IteratorStep next() override {
+    ++step;
+    IteratorStep s;
+    if (step == 1) { s.value = [st = st] { st->log->push_back("d1"); return std::optional<EffectError>{}; }; return s; }
+    if (step == 2) {
+      if (*st->divert) st->fiber->invalidate_target();
+      s.value = [st = st] { st->log->push_back("d2"); return std::optional<EffectError>{}; };
+      return s;
+    }
+    *st->reached_second = true;
+    s.done = true;
+    return s;
+  }
+  std::optional<EffectError> close() override { *st->closed_flag = true; return std::nullopt; }
+};
 }  // namespace
 
 int main() {
-  // Satisfy activates, unsatisfied deactivates with reverse rollback
-  {
-    Runtime rt;
-    Recorder rec;
-    auto added = rt.add_fiber(make_spec("main",
-                                     {Requirement::equals("mode", Value::string("on"))},
-                                     rec, {"a", "b"}));
-    CHECK(added.ok());
-    const FiberId id = *added.id;
-    CHECK_EQ(state_of(rt, id), FiberState::Inactive);
-    CHECK_EQ(rec.activations, 0);
-    // No satisfying value yet and the fiber is inactive: no action (Neutral)
-    CHECK_EQ(rt.classify_change(id, "mode"), CoeffectClass::Neutral);
-    rt.set_coeffect("mode", Value::string("on"));
-    CHECK_EQ(state_of(rt, id), FiberState::Active);
-    CHECK_EQ(rec.activations, 1);
-    CHECK_EQ(rt.fiber_info(id)->registered_effects, std::size_t(2));
-    CHECK((rec.log == std::vector<std::string>{"activate:main", "+a", "+b"}));
-    rt.set_coeffect("mode", Value::string("off"));
-    CHECK_EQ(state_of(rt, id), FiberState::Inactive);
-    CHECK_EQ(rt.fiber_info(id)->registered_effects, std::size_t(0));
-    CHECK((rec.log == std::vector<std::string>{"activate:main", "+a", "+b", "-b", "-a"}));
-  }
+  const auto dep = make_key("dep");
+  const auto svc = make_key("svc");
 
-  // Neutral changes do not disturb an active fiber
+  // 六态：初始 PENDING，refresh 期间可观察 LOADING，完成后 ACTIVE 且 inertia 归零
   {
-    Runtime rt;
-    Recorder rec;
-    auto added = rt.add_fiber(make_spec("n",
-                                     {Requirement::present("cfg")}, rec, {"x"}));
-    const FiberId id = *added.id;
-    rt.set_coeffect("cfg", Value::i64(1));
-    CHECK_EQ(state_of(rt, id), FiberState::Active);
-    CHECK_EQ(rec.activations, 1);
-    // Unrelated key: neutral, nothing runs
-    CHECK_EQ(rt.classify_change(id, "other"), CoeffectClass::Neutral);
-    rt.set_coeffect("other", Value::i64(9));
-    CHECK_EQ(rec.activations, 1);
-    CHECK_EQ((int)rec.log.size(), 2);
-    // Presence requirement with a new value: still satisfied, neutral, no restart
-    CHECK_EQ(rt.classify_change(id, "cfg"), CoeffectClass::Neutral);
-    rt.set_coeffect("cfg", Value::i64(2));
-    CHECK_EQ(rec.activations, 1);
-    CHECK_EQ(state_of(rt, id), FiberState::Active);
-    // Unsatisfied while inactive is also neutral (no spurious activation)
-    rt.erase_coeffect("cfg");
-    CHECK_EQ(state_of(rt, id), FiberState::Inactive);
-    const int acts = rec.activations;
-    CHECK_EQ(rt.classify_change(id, "cfg"), CoeffectClass::Neutral);
-    rt.set_coeffect("unrelated", Value::null());
-    CHECK_EQ(rec.activations, acts);
-  }
-
-  // Coeffect change that breaks satisfaction classifies Unsatisfied
-  {
-    Runtime rt;
-    Recorder rec;
-    rt.set_coeffect("mode", Value::string("on"));
-    auto added = rt.add_fiber(make_spec("s",
-                                     {Requirement::equals("mode", Value::string("on"))},
-                                     rec, {"a"}));
-    const FiberId id = *added.id;
-    // Already satisfied at registration: coeffect evaluation activates it
-    CHECK_EQ(state_of(rt, id), FiberState::Active);
-    CHECK_EQ(rec.activations, 1);
-    rt.set_coeffect("mode", Value::string("off"));
-    CHECK_EQ(state_of(rt, id), FiberState::Inactive);
-  }
-
-  // AND semantics across multiple requirements
-  {
-    Runtime rt;
-    Recorder rec;
-    auto added = rt.add_fiber(make_spec("and",
-                                     {Requirement::equals("a", Value::i64(1)),
-                                      Requirement::present("b")},
-                                     rec, {"e"}));
-    const FiberId id = *added.id;
-    rt.set_coeffect("a", Value::i64(1));
-    CHECK_EQ(state_of(rt, id), FiberState::Inactive);
-    rt.set_coeffect("b", Value::boolean(false));
-    CHECK_EQ(state_of(rt, id), FiberState::Active);
-    rt.erase_coeffect("b");
-    CHECK_EQ(state_of(rt, id), FiberState::Inactive);
-  }
-
-  // Rollback failure freezes the fiber; release performs manual disposal
-  {
-    Runtime rt;
-    Recorder rec;
-    FiberSpec spec;
-    spec.name = "fragile";
-    spec.requirements = {Requirement::present("go")};
-    spec.on_activate = [&rec](FiberContext& ctx) {
-      ++rec.activations;
-      ctx.effect("ok1", [&rec] { rec.log.push_back("+ok1"); return true; },
-                 [&rec] { rec.log.push_back("-ok1"); return true; });
-      ctx.effect("bad", [&rec] { rec.log.push_back("+bad"); return true; },
-                 [&rec] { rec.log.push_back("-bad"); return false; });
-      ctx.effect("ok2", [&rec] { rec.log.push_back("+ok2"); return true; },
-                 [&rec] { rec.log.push_back("-ok2"); return true; });
+    FiberSystem sys;
+    std::shared_ptr<Fiber> fiber;
+    bool saw_loading = false;
+    int applies = 0;
+    auto spec = base_spec("f1");
+    spec.apply = [&](FiberContext&, const std::optional<Value>&) {
+      ++applies;
+      saw_loading = fiber && fiber->kind() == Kind::Loading;
+      return Effect::noop();
     };
-    auto added = rt.add_fiber(std::move(spec));
-    const FiberId id = *added.id;
-    rt.set_coeffect("go", Value::null());
-    CHECK_EQ(state_of(rt, id), FiberState::Active);
-    rt.erase_coeffect("go");
-    CHECK_EQ(state_of(rt, id), FiberState::Frozen);
-    // reverse order attempted all: ok2 and ok1 removed, bad retained
-    CHECK((rec.log == std::vector<std::string>{"+ok1", "+bad", "+ok2", "-ok2", "-bad", "-ok1"}));
-    CHECK_EQ(rt.fiber_info(id)->registered_effects, std::size_t(1));
-    // Frozen rejects reactivation
-    const int acts = rec.activations;
-    rt.set_coeffect("go", Value::null());
-    CHECK_EQ(state_of(rt, id), FiberState::Frozen);
-    CHECK_EQ(rec.activations, acts);
-    // Removal refused while frozen
-    CHECK(!rt.remove_fiber(id));
-    // Manual disposal discards the retained inverse without running it
-    const std::size_t log_size = rec.log.size();
-    auto rel = rt.release_fiber(id);
-    CHECK(rel.ok);
-    CHECK_EQ(rel.discarded, std::size_t(1));
-    CHECK_EQ(rec.log.size(), log_size);
-    CHECK_EQ(state_of(rt, id), FiberState::Inactive);
-    CHECK_EQ(rt.fiber_info(id)->registered_effects, std::size_t(0));
-    // After disposal a satisfying change may activate again
-    rt.set_coeffect("go", Value::null());
-    CHECK_EQ(state_of(rt, id), FiberState::Active);
-    CHECK_EQ(rec.activations, acts + 1);
+    auto created = sys.create(spec);
+    CHECK(created.ok());
+    fiber = created.fiber;
+    CHECK_EQ(fiber->kind(), Kind::Pending);
+    CHECK(!fiber->refresh().has_value());
+    CHECK_EQ(fiber->kind(), Kind::Active);
+    CHECK(saw_loading);
+    CHECK_EQ(applies, 1);
+    CHECK(!fiber->inertia_active());
+    // sameView 无变化：再次 refresh 不重跑 apply
+    CHECK(!fiber->refresh().has_value());
+    CHECK_EQ(applies, 1);
   }
 
-  // Apply failure during activation rolls back earlier effects only
+  // 依赖链与 provider 撤回：base.remove 后 provider/consumer 回 PENDING 且无 guard 诊断
   {
-    Runtime rt;
+    FiberSystem sys;
+    auto base_spec1 = base_spec("base"); base_spec1.provide = {dep};
+    auto prov_spec = base_spec("provider"); prov_spec.inject = {dep}; prov_spec.provide = {svc};
+    auto cons_spec = base_spec("consumer"); cons_spec.inject = {svc};
+    auto base = sys.create(base_spec1).fiber;
+    auto provider = sys.create(prov_spec).fiber;
+    auto consumer = sys.create(cons_spec).fiber;
+    CHECK(!base->refresh().has_value());
+    CHECK(!provider->refresh().has_value());
+    CHECK(!consumer->refresh().has_value());
+    CHECK_EQ(provider->kind(), Kind::Active);
+    CHECK_EQ(consumer->kind(), Kind::Active);
+    CHECK(!base->remove().has_value());
+    CHECK_EQ(base->kind(), Kind::Disposed);
+    CHECK_EQ(provider->kind(), Kind::Pending);
+    CHECK_EQ(consumer->kind(), Kind::Pending);
+    CHECK(sys.diagnostics().empty());
+  }
+
+  // FAILED 不自动重试，update 才恢复；revision 与 config 透传
+  {
+    FiberSystem sys;
+    bool fails = true;
+    int applies = 0;
+    std::optional<Value> seen_config;
+    auto spec = base_spec("f4");
+    spec.apply = [&](FiberContext&, const std::optional<Value>& config) {
+      ++applies;
+      seen_config = config;
+      if (fails) throw std::runtime_error("boom");
+      return Effect::noop();
+    };
+    auto fiber = sys.create(spec).fiber;
+    CHECK(!fiber->refresh().has_value());
+    CHECK_EQ(fiber->kind(), Kind::Failed);
+    CHECK(fiber->state().error.find("boom") != std::string::npos);
+    CHECK(!fiber->refresh().has_value());
+    CHECK_EQ(fiber->kind(), Kind::Failed);
+    CHECK_EQ(applies, 1);
+    fails = false;
+    CHECK(!fiber->update().has_value());
+    CHECK_EQ(fiber->kind(), Kind::Active);
+    CHECK_EQ(applies, 2);
+    CHECK_EQ(fiber->revision(), std::uint64_t(1));
+    CHECK(!fiber->update(Value::i64(5)).has_value());
+    CHECK(seen_config.has_value() && *seen_config == Value::i64(5));
+    CHECK_EQ(fiber->revision(), std::uint64_t(2));
+  }
+
+  // DISPOSED 终态：remove 后不可刷新，系统注册表回收
+  {
+    FiberSystem sys;
+    auto fiber = sys.create(base_spec("f5")).fiber;
+    CHECK(!fiber->refresh().has_value());
+    CHECK_EQ(sys.fibers_size(), std::size_t(1));
+    CHECK(!fiber->remove().has_value());
+    CHECK_EQ(fiber->kind(), Kind::Disposed);
+    CHECK_EQ(sys.fibers_size(), std::size_t(0));
+    CHECK(!fiber->refresh().has_value());
+    CHECK_EQ(fiber->kind(), Kind::Disposed);
+    CHECK(!fiber->remove().has_value());
+  }
+
+  // create 不自动激活（R12）；自提供被 viewFor 排除
+  {
+    FiberSystem sys;
+    auto provider_spec = base_spec("p"); provider_spec.provide = {svc};
+    auto provider = sys.create(provider_spec).fiber;
+    CHECK(!provider->refresh().has_value());
+    auto cons_spec = base_spec("c"); cons_spec.inject = {svc};
+    auto consumer = sys.create(cons_spec).fiber;
+    CHECK_EQ(consumer->kind(), Kind::Pending);
+    CHECK(!consumer->refresh().has_value());
+    CHECK_EQ(consumer->kind(), Kind::Active);
+    const auto self_key = make_key("selfsvc");
+    auto self_spec = base_spec("self"); self_spec.inject = {self_key}; self_spec.provide = {self_key};
+    auto self_fiber = sys.create(self_spec).fiber;
+    CHECK(!self_fiber->refresh().has_value());
+    CHECK_EQ(self_fiber->kind(), Kind::Pending);
+    CHECK(sys.provider_of(self_key, "self", sys.default_realm()) == nullptr);
+    // providerOf 只返回 ACTIVE 提供者；自提供纤维恒 PENDING 故为空
+    CHECK(sys.provider_of(self_key, "", sys.default_realm()) == nullptr);
+    CHECK(sys.provider_of(svc, "", sys.default_realm()) == provider.get());
+    CHECK(sys.provider_of(svc, provider->uid(), sys.default_realm()) == nullptr);
+  }
+
+  // PROVIDER_DUPLICATE 与 autoProvide 默认值/values 覆盖/generation
+  {
+    FiberSystem sys;
+    auto p1_spec = base_spec("p1"); p1_spec.provide = {svc};
+    auto p1 = sys.create(p1_spec).fiber;
+    CHECK(!p1->refresh().has_value());
+    const auto committed = sys.committed_for(svc, sys.default_realm());
+    CHECK(committed != nullptr);
+    if (committed) {
+      CHECK_EQ(committed->value, Value::string("svc"));
+      CHECK_EQ(committed->generation, std::uint64_t(1));
+    }
+    CHECK_EQ(sys.revision_of(svc, sys.default_realm()), std::uint64_t(1));
+    auto p2_spec = base_spec("p2"); p2_spec.provide = {svc};
+    auto dup = sys.create(p2_spec);
+    CHECK(!dup.ok());
+    CHECK(err_contains(dup.error, "PROVIDER_DUPLICATE"));
+    auto manual = sys.claim(svc, sys.default_realm(), Value::string("x"), p1.get());
+    CHECK(!manual.ok());
+    CHECK(!p1->remove().has_value());
+    auto manual2 = sys.claim(svc, sys.default_realm(), Value::string("x"), p1.get());
+    CHECK(manual2.ok());
+    CHECK_EQ(sys.revision_of(svc, sys.default_realm()), std::uint64_t(2));
+    if (manual2.binding) sys.release(manual2.binding);
+    // values 覆盖默认 key.name
+    const auto svc2 = make_key("svc2");
+    auto p3_spec = base_spec("p3"); p3_spec.provide = {svc2}; p3_spec.values[svc2.symbol] = Value::string("custom");
+    auto p3 = sys.create(p3_spec).fiber;
+    CHECK(!p3->refresh().has_value());
+    const auto c3 = sys.committed_for(svc2, sys.default_realm());
+    CHECK(c3 != nullptr);
+    if (c3) CHECK_EQ(c3->value, Value::string("custom"));
+  }
+
+  // check 门禁决定需求满足（无值相等比较，R15）
+  {
+    FiberSystem sys;
+    bool valid = false;
+    auto p_spec = base_spec("p"); p_spec.provide = {svc};
+    p_spec.checks[svc.symbol] = [&] { return valid; };
+    auto provider = sys.create(p_spec).fiber;
+    CHECK(!provider->refresh().has_value());
+    CHECK_EQ(provider->kind(), Kind::Active);
+    auto c_spec = base_spec("c"); c_spec.inject = {svc};
+    auto consumer = sys.create(c_spec).fiber;
+    CHECK(!consumer->refresh().has_value());
+    CHECK_EQ(consumer->kind(), Kind::Pending);
+    valid = true;
+    CHECK(!consumer->refresh().has_value());
+    CHECK_EQ(consumer->kind(), Kind::Active);
+  }
+
+  // dependents 同步登记/撤回与 Impl.check 动态失效（G02/G03）
+  {
+    FiberSystem sys;
+    auto p_spec = base_spec("provider"); p_spec.provide = {svc};
+    auto c_spec = base_spec("consumer"); c_spec.inject = {svc};
+    auto provider = sys.create(p_spec).fiber;
+    auto consumer = sys.create(c_spec).fiber;
+    CHECK(!provider->refresh().has_value());
+    CHECK(!consumer->refresh().has_value());
+    CHECK(consumer->target().has_value());
+    auto impl = consumer->target() ? view_get(*consumer->target(), svc) : nullptr;
+    CHECK(impl != nullptr);
+    if (impl) {
+      CHECK(impl->dependents && impl->dependents->count("consumer"));
+      CHECK(impl->check && impl->check());
+    }
+    CHECK_EQ(provider->dependents_count(), std::size_t(1));
+    CHECK(!consumer->remove().has_value());
+    if (impl) CHECK(impl->dependents && impl->dependents->empty());
+    CHECK_EQ(provider->dependents_count(), std::size_t(0));
+    CHECK(!provider->remove().has_value());
+    if (impl) CHECK(impl->check && !impl->check());
+  }
+
+  // ctx.effect 多逆在 unload 时全部执行（unloadHost 并发，次数断言）
+  {
+    FiberSystem sys;
+    std::atomic<int> disposed_count{0};
+    auto p_spec = base_spec("provider"); p_spec.provide = {dep};
+    auto provider = sys.create(p_spec).fiber;
+    auto c_spec = base_spec("consumer"); c_spec.inject = {dep};
+    c_spec.apply = [&](FiberContext& ctx, const std::optional<Value>&) {
+      ctx.effect([&](FiberContext&) {
+        return Effect::disposer([&] { disposed_count.fetch_add(1); return std::optional<EffectError>{}; });
+      });
+      ctx.effect([&](FiberContext&) {
+        return Effect::disposer([&] { disposed_count.fetch_add(1); return std::optional<EffectError>{}; });
+      });
+      return Effect::noop();
+    };
+    auto consumer = sys.create(c_spec).fiber;
+    CHECK(!provider->refresh().has_value());
+    CHECK(!consumer->refresh().has_value());
+    CHECK_EQ(consumer->kind(), Kind::Active);
+    CHECK(!provider->remove().has_value());
+    CHECK_EQ(consumer->kind(), Kind::Pending);
+    CHECK_EQ(disposed_count.load(), 2);
+  }
+
+  // G06 L-Divert：迭代中 target 失效 -> guard 停迭代并 close，最终 PENDING 不再达第二 yield 后代码
+  {
+    FiberSystem sys;
+    auto p_spec = base_spec("provider-A"); p_spec.provide = {svc};
+    auto provider_a = sys.create(p_spec).fiber;
+    CHECK(!provider_a->refresh().has_value());
+    std::shared_ptr<Fiber> fiber;
+    bool should_divert = false;
+    bool reached_second = false;
+    bool iter_closed = false;
+    std::atomic<int> old_dispose_kind{0};
     std::vector<std::string> log;
-    FiberSpec spec;
-    spec.name = "applyfail";
-    spec.requirements = {Requirement::present("go")};
-    spec.on_activate = [&log](FiberContext& ctx) {
-      ctx.effect("first", [&log] { log.push_back("+first"); return true; },
-                 [&log] { log.push_back("-first"); return true; });
-      const bool second = ctx.effect("second", [&log] { log.push_back("+second"); return false; },
-                 [&log] { log.push_back("-second"); return true; });
-      CHECK(!second);
-      const bool third = ctx.effect("third", [&log] { log.push_back("+third"); return true; },
-                 [&log] { log.push_back("-third"); return true; });
-      CHECK(!third);  // no applies after the failed activation point
+    auto spec = base_spec("diverter");
+    spec.inject = {svc};
+    spec.apply = [&](FiberContext&, const std::optional<Value>&) {
+      auto iter = std::make_shared<DivertIter>();
+      iter->st = std::make_shared<DivertState>();
+      iter->st->fiber = fiber.get();
+      iter->st->divert = &should_divert;
+      iter->st->reached_second = &reached_second;
+      iter->st->closed_flag = &iter_closed;
+      iter->st->log = &log;
+      return Effect::iterator(iter);
     };
-    auto added = rt.add_fiber(std::move(spec));
-    const FiberId id = *added.id;
-    rt.set_coeffect("go", Value::null());
-    CHECK_EQ(state_of(rt, id), FiberState::Inactive);
-    CHECK_EQ(rt.fiber_info(id)->registered_effects, std::size_t(0));
-    CHECK((log == std::vector<std::string>{"+first", "+second", "-first"}));
+    auto created = sys.create(spec);
+    fiber = created.fiber;
+    CHECK(!fiber->refresh().has_value());
+    CHECK_EQ(fiber->kind(), Kind::Active);
+    CHECK(reached_second);
+    should_divert = true;
+    reached_second = false;
+    iter_closed = false;
+    log.clear();
+    CHECK(!fiber->update().has_value());
+    CHECK_EQ(fiber->kind(), Kind::Pending);
+    CHECK(!reached_second);
+    CHECK(iter_closed);
+    (void)old_dispose_kind;
   }
 
-  // Throwing activation callback: rollback, no exception escapes
+  // guard 超时诊断：provider update 时 consumer 未去活 -> 记录诊断并有界完成
   {
-    Runtime rt;
-    std::vector<std::string> log;
-    FiberSpec spec;
-    spec.name = "thrower";
-    spec.requirements = {Requirement::present("go")};
-    spec.on_activate = [&log](FiberContext& ctx) {
-      ctx.effect("e", [&log] { log.push_back("+e"); return true; },
-                 [&log] { log.push_back("-e"); return true; });
-      throw 42;
-    };
-    auto added = rt.add_fiber(std::move(spec));
-    const FiberId id = *added.id;
-    rt.set_coeffect("go", Value::null());
-    CHECK_EQ(state_of(rt, id), FiberState::Inactive);
-    CHECK((log == std::vector<std::string>{"+e", "-e"}));
+    FiberSystemOptions options;
+    options.guard_timeout_ms = 30;
+    FiberSystem sys(options);
+    auto p_spec = base_spec("t03-provider"); p_spec.provide = {svc};
+    auto c_spec = base_spec("t03-consumer"); c_spec.inject = {svc};
+    auto provider = sys.create(p_spec).fiber;
+    auto consumer = sys.create(c_spec).fiber;
+    CHECK(!provider->refresh().has_value());
+    CHECK(!consumer->refresh().has_value());
+    CHECK_EQ(provider->kind(), Kind::Active);
+    const auto started = std::chrono::steady_clock::now();
+    CHECK(!provider->update().has_value());
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    CHECK(elapsed < 400ms);
+    const auto diags = sys.diagnostics();
+    CHECK_EQ(diags.size(), std::size_t(1));
+    if (!diags.empty()) {
+      CHECK_EQ(diags[0].uid, std::string("t03-provider"));
+      CHECK_EQ(diags[0].waited_ms, std::uint64_t(30));
+      CHECK(diags[0].dependents.size() == 1 && diags[0].dependents[0] == "t03-consumer");
+    }
+    auto drained = sys.drain(1000);
+    CHECK(err_contains(drained.error, "FIBER_GUARD_TIMEOUT"));
+    (void)consumer;
   }
 
-  // Interleaving independence: deactivating one fiber leaves the other intact
+  // 父子 fiber 树：父 update 退役旧子，父 remove 子树全 DISPOSED，逆各一次
   {
-    Runtime rt;
-    Recorder ra;
-    Recorder rb;
-    auto a = rt.add_fiber(make_spec("A", {Requirement::equals("ka", Value::i64(1))}, ra, {"a1", "a2"}));
-    auto b = rt.add_fiber(make_spec("B", {Requirement::equals("kb", Value::i64(1))}, rb, {"b1", "b2"}));
-    rt.set_coeffect("ka", Value::i64(1));
-    rt.set_coeffect("kb", Value::i64(1));
-    CHECK_EQ(rt.active_count(), std::size_t(2));
-    rt.set_coeffect("ka", Value::i64(0));  // deactivate A only
-    CHECK_EQ(state_of(rt, *a.id), FiberState::Inactive);
-    CHECK_EQ(state_of(rt, *b.id), FiberState::Active);
-    CHECK_EQ(rt.fiber_info(*b.id)->registered_effects, std::size_t(2));
-    CHECK((ra.log == std::vector<std::string>{"activate:A", "+a1", "+a2", "-a2", "-a1"}));
-    CHECK((rb.log == std::vector<std::string>{"activate:B", "+b1", "+b2"}));
-    rt.set_coeffect("kb", Value::i64(0));
-    CHECK((rb.log == std::vector<std::string>{"activate:B", "+b1", "+b2", "-b2", "-b1"}));
-    CHECK_EQ(rt.active_count(), std::size_t(0));
-  }
-
-  // remove_fiber rolls back active fibers and refuses unknown ids
-  {
-    Runtime rt;
-    Recorder rec;
-    auto added = rt.add_fiber(make_spec("rm", {Requirement::present("go")}, rec, {"e"}));
-    const FiberId id = *added.id;
-    rt.set_coeffect("go", Value::null());
-    CHECK(rt.remove_fiber(id));
-    CHECK(!rt.fiber_info(id).has_value());
-    CHECK((rec.log == std::vector<std::string>{"activate:rm", "+e", "-e"}));
-    CHECK(!rt.remove_fiber(id));
-    CHECK(!rt.remove_fiber(9999));
-  }
-
-  // Registration validation
-  {
-    Runtime rt;
-    Recorder rec;
-    auto empty_name = rt.add_fiber(make_spec("", {}, rec, {}));
-    CHECK(!empty_name.ok());
-    auto bad_key = rt.add_fiber(make_spec("x", {Requirement::present("")}, rec, {}));
-    CHECK(!bad_key.ok());
-    CHECK_EQ(rt.size(), std::size_t(0));
-    auto rel_unknown = rt.release_fiber(4242);
-    CHECK(!rel_unknown.ok);
-    CHECK_EQ(rt.classify_change(4242, "anything"), CoeffectClass::Neutral);
-  }
-
-  // Reentrant set_coeffect during activation does not deadlock or corrupt
-  {
-    Runtime rt;
-    Recorder rec;
-    FiberSpec spec = make_spec("re", {Requirement::present("go")}, rec, {"e"});
-    const auto inner = spec.on_activate;
-    spec.on_activate = [&rt, inner](FiberContext& ctx) {
-      rt.set_coeffect("side", Value::i64(1));
-      inner(ctx);
-    };
-    auto added = rt.add_fiber(std::move(spec));
-    const FiberId id = *added.id;
-    rt.set_coeffect("go", Value::null());
-    CHECK_EQ(state_of(rt, id), FiberState::Active);
-    CHECK(rt.coeffect("side").has_value());
-    CHECK_EQ(rec.activations, 1);
-  }
-
-  // Satisfied classification is observable during deferred reentrant evaluation:
-  // the inner set_coeffect is pending while the outer activation runs, so the
-  // dependent fiber is met-but-not-yet-active at classification time.
-  {
-    Runtime rt;
-    Recorder rb;
-    auto b = rt.add_fiber(make_spec("B", {Requirement::present("kb")}, rb, {"be"}));
-    CoeffectClass seen = CoeffectClass::Neutral;
-    bool seen_set = false;
-    FiberSpec spec;
-    spec.name = "A";
-    spec.requirements = {Requirement::present("ga")};
-    spec.on_activate = [&](FiberContext& ctx) {
-      rt.set_coeffect("kb", Value::null());
-      seen = rt.classify_change(*b.id, "kb");
-      seen_set = true;
-      ctx.effect("ae", [] { return true; }, [] { return true; });
-    };
-    auto a = rt.add_fiber(std::move(spec));
-    rt.set_coeffect("ga", Value::null());
-    CHECK(seen_set);
-    CHECK_EQ(seen, CoeffectClass::Satisfied);
-    CHECK_EQ(state_of(rt, *a.id), FiberState::Active);
-    CHECK_EQ(state_of(rt, *b.id), FiberState::Active);  // pending evaluation ran B
-  }
-
-  // Deferred nested changes evaluate FIFO in call order (kc before kb):
-  {
-    Runtime rt;
-    std::vector<std::string> order;
-    auto mk = [&](const char* nm, const char* key) {
-      FiberSpec spec;
-      spec.name = nm;
-      spec.requirements = {Requirement::present(key)};
-      spec.on_activate = [&order, nm](FiberContext& ctx) {
-        order.push_back(nm);
-        ctx.effect("e", [] { return true; }, [] { return true; });
+    FiberSystem sys;
+    std::vector<std::string> calls;
+    std::vector<std::shared_ptr<Fiber>> children;
+    int generation = 0;
+    std::shared_ptr<Fiber> parent;
+    auto parent_spec = base_spec("t03-parent");
+    parent_spec.apply = [&](FiberContext&, const std::optional<Value>&) {
+      const int current = ++generation;
+      FiberSpec child_spec = base_spec("t03-child-" + std::to_string(current));
+      child_spec.parent = parent.get();
+      child_spec.apply = [&calls, current](FiberContext&, const std::optional<Value>&) {
+        return Effect::disposer([&calls, current] {
+          calls.push_back("child-" + std::to_string(current) + "-dispose");
+          return std::optional<EffectError>{};
+        });
       };
-      return rt.add_fiber(std::move(spec));
+      auto created = sys.create(child_spec);
+      if (created.fiber) children.push_back(created.fiber);
+      return Effect::noop();
     };
-    auto b = mk("B", "kb");
-    auto c = mk("C", "kc");
-    FiberSpec spec;
-    spec.name = "A";
-    spec.requirements = {Requirement::present("ga")};
-    spec.on_activate = [&rt](FiberContext& ctx) {
-      rt.set_coeffect("kc", Value::null());  // queued first
-      rt.set_coeffect("kb", Value::null());  // queued second
-      ctx.effect("ae", [] { return true; }, [] { return true; });
-    };
-    auto a = rt.add_fiber(std::move(spec));
-    rt.set_coeffect("ga", Value::null());
-    CHECK((order == std::vector<std::string>{"C", "B"}));
-    CHECK_EQ(state_of(rt, *a.id), FiberState::Active);
-    CHECK_EQ(state_of(rt, *b.id), FiberState::Active);
-    CHECK_EQ(state_of(rt, *c.id), FiberState::Active);
+    auto created_parent = sys.create(parent_spec);
+    parent = created_parent.fiber;
+    CHECK(!parent->refresh().has_value());
+    CHECK_EQ(children.size(), std::size_t(1));
+    CHECK(!children[0]->refresh().has_value());
+    CHECK_EQ(children[0]->kind(), Kind::Active);
+    CHECK(!parent->update().has_value());
+    CHECK((calls == std::vector<std::string>{"child-1-dispose"}));
+    CHECK_EQ(children[0]->kind(), Kind::Disposed);
+    CHECK_EQ(children.size(), std::size_t(2));
+    CHECK(!children[1]->refresh().has_value());
+    CHECK_EQ(children[1]->kind(), Kind::Active);
+    CHECK(!parent->remove().has_value());
+    CHECK((calls == std::vector<std::string>{"child-1-dispose", "child-2-dispose"}));
+    CHECK_EQ(children[1]->kind(), Kind::Disposed);
+    CHECK_EQ(parent->kind(), Kind::Disposed);
   }
 
-  // Fiber without requirements activates on registration (vacuous satisfaction)
+  // target 变化时先 dispose 旧 apply 再跑新 apply（经 provider update 重供）
   {
-    Runtime rt;
-    Recorder rec;
-    auto added = rt.add_fiber(make_spec("free", {}, rec, {"e"}));
-    CHECK_EQ(state_of(rt, *added.id), FiberState::Active);
+    FiberSystemOptions options;
+    options.guard_timeout_ms = 30;
+    FiberSystem sys(options);
+    std::vector<std::string> provider_events;
+    std::vector<std::string> consumer_events;
+    int p_counter = 0;
+    int c_counter = 0;
+    auto p_spec = base_spec("t03-target-provider");
+    p_spec.provide = {svc};
+    p_spec.auto_provide = false;
+    p_spec.apply = [&](FiberContext& ctx, const std::optional<Value>&) {
+      const int current = ++p_counter;
+      provider_events.push_back("apply-" + std::to_string(current));
+      (void)ctx.provide(svc, Value::string("v" + std::to_string(current)));
+      return Effect::disposer([&provider_events, current] {
+        provider_events.push_back("dispose-" + std::to_string(current));
+        return std::optional<EffectError>{};
+      });
+    };
+    auto c_spec = base_spec("t03-target-consumer");
+    c_spec.inject = {svc};
+    c_spec.apply = [&](FiberContext&, const std::optional<Value>&) {
+      const int current = ++c_counter;
+      consumer_events.push_back("apply-" + std::to_string(current));
+      return Effect::disposer([&consumer_events, current] {
+        consumer_events.push_back("dispose-" + std::to_string(current));
+        return std::optional<EffectError>{};
+      });
+    };
+    auto provider = sys.create(p_spec).fiber;
+    auto consumer = sys.create(c_spec).fiber;
+    CHECK(!provider->refresh().has_value());
+    CHECK(!consumer->refresh().has_value());
+    CHECK((consumer_events == std::vector<std::string>{"apply-1"}));
+    CHECK(!provider->update().has_value());
+    CHECK((consumer_events == std::vector<std::string>{"apply-1", "dispose-1", "apply-2"}));
+    CHECK_EQ(consumer->kind(), Kind::Active);
+    CHECK((provider_events == std::vector<std::string>{"apply-1", "dispose-1", "apply-2"}));
+  }
+
+  // FiberContext 面：get/set/provide/effect 与 strict 未声明失败进 FAILED
+  {
+    FiberSystem sys;
+    auto p_spec = base_spec("ctx-provider"); p_spec.provide = {dep};
+    p_spec.values[dep.symbol] = Value::string("dep-value");
+    auto provider = sys.create(p_spec).fiber;
+    CHECK(!provider->refresh().has_value());
+    const auto extra = make_key("extra");
+    const auto local_key = make_key("local");
+    std::string seen_dep;
+    bool seen_local = false;
+    bool provided_ok = false;
+    bool effect_disposed = false;
+    auto c_spec = base_spec("ctx-consumer"); c_spec.inject = {dep};
+    c_spec.apply = [&](FiberContext& ctx, const std::optional<Value>&) {
+      seen_dep = *ctx.get(dep).as_string();
+      (void)ctx.set(local_key, Value::i64(42));
+      seen_local = ctx.get_optional(local_key).has_value();
+      provided_ok = ctx.provide(extra, Value::string("extra-v")).ok();
+      ctx.effect([&](FiberContext&) {
+        return Effect::disposer([&] { effect_disposed = true; return std::optional<EffectError>{}; });
+      });
+      return Effect::noop();
+    };
+    auto consumer = sys.create(c_spec).fiber;
+    CHECK(!consumer->refresh().has_value());
+    CHECK_EQ(consumer->kind(), Kind::Active);
+    CHECK_EQ(seen_dep, std::string("dep-value"));
+    CHECK(seen_local);
+    CHECK(provided_ok);
+    const auto extra_impl = sys.committed_for(extra, sys.default_realm());
+    CHECK(extra_impl != nullptr);
+    if (extra_impl) CHECK_EQ(extra_impl->value, Value::string("extra-v"));
+    CHECK(!consumer->remove().has_value());
+    CHECK(effect_disposed);
+    // strict get 未声明键 -> FAILED 且错误含 UNDECLARED_ACCESS
+    const auto alien = make_key("alien");
+    auto bad_spec = base_spec("ctx-bad");
+    bad_spec.apply = [&](FiberContext& ctx, const std::optional<Value>&) {
+      (void)ctx.get(alien);
+      return Effect::noop();
+    };
+    auto bad = sys.create(bad_spec).fiber;
+    CHECK(!bad->refresh().has_value());
+    CHECK_EQ(bad->kind(), Kind::Failed);
+    CHECK(bad->state().error.find("UNDECLARED_ACCESS") != std::string::npos);
+  }
+
+  // track/drain 错误轨道：通知触发的转换失败经 drain 聚合上报
+  {
+    FiberSystem sys;
+    auto p_spec = base_spec("drain-provider"); p_spec.provide = {dep};
+    auto c_spec = base_spec("drain-consumer"); c_spec.inject = {dep};
+    c_spec.apply = [](FiberContext&, const std::optional<Value>&) {
+      return Effect::disposer([] {
+        return std::optional<EffectError>{make_effect_error("consumer-dispose-boom")};
+      });
+    };
+    auto provider = sys.create(p_spec).fiber;
+    auto consumer = sys.create(c_spec).fiber;
+    CHECK(!provider->refresh().has_value());
+    CHECK(!consumer->refresh().has_value());
+    CHECK_EQ(consumer->kind(), Kind::Active);
+    CHECK(!provider->remove().has_value());
+    CHECK_EQ(consumer->kind(), Kind::Pending);
+    auto drained = sys.drain(1000);
+    CHECK(!drained.ok());
+    CHECK(err_contains(drained.error, "consumer-dispose-boom"));
+  }
+
+  // disposeRealm 只清理目标 realm（T-13）
+  {
+    FiberSystem sys;
+    const Realm realm_a = make_realm("fiber-realm-a");
+    const Realm realm_b = make_realm("fiber-realm-b");
+    auto pa_spec = base_spec("realm-a-provider"); pa_spec.provide = {svc}; pa_spec.realm = realm_a;
+    pa_spec.values[svc.symbol] = Value::string("a");
+    auto pb_spec = base_spec("realm-b-provider"); pb_spec.provide = {svc}; pb_spec.realm = realm_b;
+    pb_spec.values[svc.symbol] = Value::string("b");
+    auto provider_a = sys.create(pa_spec).fiber;
+    auto provider_b = sys.create(pb_spec).fiber;
+    CHECK(!provider_a->refresh().has_value());
+    CHECK(!provider_b->refresh().has_value());
+    const auto ca = sys.committed_for(svc, realm_a);
+    CHECK(ca != nullptr);
+    if (ca) CHECK_EQ(ca->value, Value::string("a"));
+    sys.dispose_realm(realm_a);
+    CHECK(sys.committed_for(svc, realm_a) == nullptr);
+    const auto cb = sys.committed_for(svc, realm_b);
+    CHECK(cb != nullptr);
+    if (cb) CHECK_EQ(cb->value, Value::string("b"));
+    auto c_spec = base_spec("realm-b-consumer"); c_spec.inject = {svc}; c_spec.realm = realm_b;
+    auto consumer = sys.create(c_spec).fiber;
+    CHECK(!consumer->refresh().has_value());
+    CHECK_EQ(consumer->kind(), Kind::Active);
+    CHECK(!provider_a->remove().has_value());
+    CHECK(!provider_b->remove().has_value());
+    CHECK(!consumer->remove().has_value());
+    CHECK_EQ(sys.fibers_size(), std::size_t(0));
   }
 
   return zrtest::finish();
