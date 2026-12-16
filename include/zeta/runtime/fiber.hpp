@@ -17,9 +17,11 @@
 // The invented Frozen/release_fiber semantics of the previous draft
 // are removed; rollback failure now follows the TS FAILED path.
 
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -105,8 +107,8 @@ struct ProviderBinding {
   std::shared_ptr<Fiber> provider_ref;
   ImplPtr impl;
   ImplPtr root_impl;
-  bool available = true;
-  bool released = false;
+  std::atomic<bool> available{true};
+  std::atomic<bool> released{false};
 };
 using BindingPtr = std::shared_ptr<ProviderBinding>;
 
@@ -126,6 +128,8 @@ struct FiberSpec {
   std::map<std::uint64_t, std::function<bool()>> checks;
   bool auto_provide = true;
   std::function<Effect(class FiberContext&, const std::optional<Value>&)> apply;
+  // An asynchronous load starts on refresh and commits on a later refresh or drain.
+  std::function<std::future<Effect>(FiberContext&, const std::optional<Value>&)> async_apply;
 };
 
 struct GuardTimeoutDiagnostic {
@@ -192,12 +196,12 @@ class Fiber : public CommittedViewOwner, public std::enable_shared_from_this<Fib
   Fiber(const Fiber&) = delete;
   Fiber& operator=(const Fiber&) = delete;
 
-  LifecycleState state() const override { return state_; }
-  LifecycleState::Kind kind() const { return state_.kind; }
+  LifecycleState state() const override { std::lock_guard lock(state_mu_); return state_; }
+  LifecycleState::Kind kind() const { std::lock_guard lock(state_mu_); return state_.kind; }
   const std::string& uid() const { return spec_.uid; }
   const FiberSpec& spec() const { return spec_; }
   std::uint64_t revision() const { return revision_; }
-  bool inertia_active() const { return transition_active_; }
+  bool inertia_active() const { return transition_active_ || kind() == LifecycleState::Kind::Loading; }
   Realm realm() const { return realm_; }
   const std::optional<View>& target() const { return target_; }
   EffectHost& host() { return *host_; }
@@ -222,11 +226,21 @@ class Fiber : public CommittedViewOwner, public std::enable_shared_from_this<Fib
   friend class FiberContext;
   struct FiberFailure { EffectError error; };
 
+  struct PendingLoad {
+    FiberContext context;
+    View target;
+    std::uint64_t generation;
+    std::future<Effect> source;
+  };
+  std::unique_ptr<PendingLoad> pending_load_;
+  std::deque<std::optional<Value>> pending_updates_;
+  bool load_ready() const;
   void init();
   std::optional<EffectError> refresh_loop();
   std::optional<EffectError> update_body(std::optional<Value> config);
   std::optional<EffectError> remove_body();
-  std::optional<EffectError> reload(const View& target, std::uint64_t generation);
+  std::optional<EffectError> reload(const View& target, std::uint64_t generation,
+                                    PendingLoad* completed = nullptr);
   std::optional<EffectError> unload();
   std::optional<EffectError> fail_load(EffectError error);
   void commit_dependencies(const View& target);
@@ -241,7 +255,9 @@ class Fiber : public CommittedViewOwner, public std::enable_shared_from_this<Fib
   FiberSystem* system_ = nullptr;
   FiberSpec spec_;
   Realm realm_;
+  mutable std::mutex state_mu_;
   LifecycleState state_;
+  void set_state(LifecycleState next);
   std::optional<View> target_;
   std::uint64_t target_generation_ = 0;
   std::shared_ptr<EffectHost> host_;
@@ -258,7 +274,7 @@ class Fiber : public CommittedViewOwner, public std::enable_shared_from_this<Fib
   bool updating_ = false;
   std::uint64_t revision_ = 0;
   bool remove_requested_ = false;
-  bool transition_active_ = false;
+  std::atomic<bool> transition_active_{false};
   bool refresh_queued_ = false;
   bool removing_ = false;
   std::optional<EffectError> remove_result_;
@@ -318,6 +334,8 @@ class FiberSystem {
   Realm default_realm_;
   mutable std::recursive_mutex mutex_;
   mutable std::mutex queue_mu_;
+  // Root lookups must not wait for a component running under mutex_.
+  mutable std::mutex published_mu_;
   std::map<std::string, std::shared_ptr<Fiber>> fibers_;
   std::map<std::uint64_t, std::map<std::uint64_t, BindingPtr>> bindings_;
   std::map<std::uint64_t, std::map<std::uint64_t, BindingPtr>> latest_bindings_;

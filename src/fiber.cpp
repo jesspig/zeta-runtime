@@ -152,6 +152,11 @@ Fiber::~Fiber() {
   for (auto& provided : provided_) provided.second->released = true;
 }
 
+void Fiber::set_state(LifecycleState next) {
+  std::lock_guard lock(state_mu_);
+  state_ = std::move(next);
+}
+
 void Fiber::init() {
   if (!spec_.auto_provide) return;
   for (const auto& key : spec_.provide) {
@@ -196,7 +201,7 @@ std::optional<EffectError> Fiber::refresh() {
     system_->track([this] { return refresh(); });
     return std::nullopt;
   }
-  if (remove_requested_ || is_disposed() || is_failed()) return std::nullopt;
+  if ((remove_requested_ && !pending_load_) || is_disposed() || is_failed()) return std::nullopt;
   if (transition_active_) { refresh_queued_ = true; return std::nullopt; }
   transition_active_ = true;
   auto result = refresh_loop();
@@ -205,10 +210,30 @@ std::optional<EffectError> Fiber::refresh() {
   return result;
 }
 
+bool Fiber::load_ready() const {
+  return pending_load_ &&
+         pending_load_->source.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+}
+
 std::optional<EffectError> Fiber::refresh_loop() {
   std::optional<EffectError> result;
   while (true) {
     refresh_queued_ = false;
+    if (pending_load_) {
+      if (!load_ready()) break;
+      auto pending = std::move(pending_load_);
+      auto err = reload(pending->target, pending->generation, pending.get());
+      if (err && !result) result = err;
+      if (remove_requested_ || is_disposed()) break;
+    }
+    if (!updating_ && !pending_updates_.empty()) {
+      auto config = std::move(pending_updates_.front());
+      pending_updates_.pop_front();
+      auto err = update_body(std::move(config));
+      if (!result) result = err;
+      if (!pending_load_ && !pending_updates_.empty()) continue;
+      break;
+    }
     if (remove_requested_ || is_disposed() || is_failed()) break;
     auto target = system_->view_for(spec_.inject, realm_, spec_.uid);
     if (same_view(target, target_)) break;
@@ -219,23 +244,11 @@ std::optional<EffectError> Fiber::refresh_loop() {
         : (target.has_value() ? *target : View{});
     Disposer previous_dispose = previous.dispose ? previous.dispose : noop_disposer();
     std::optional<EffectError> err;
-    if (!target.has_value()) {
-      state_.kind = LifecycleState::Kind::Unloading;
-      state_.committed = committed;
-      state_.dispose = previous_dispose;
-      state_.error.clear();
-      err = unload();
-    } else if (previous.kind == LifecycleState::Kind::Active) {
-      state_.kind = LifecycleState::Kind::Unloading;
-      state_.committed = committed;
-      state_.dispose = previous_dispose;
-      state_.error.clear();
+    if (!target || previous.kind == LifecycleState::Kind::Active) {
+      set_state({LifecycleState::Kind::Unloading, {}, committed, previous_dispose});
       err = unload();
     } else {
-      state_.kind = LifecycleState::Kind::Loading;
-      state_.committed = committed;
-      state_.dispose = noop_disposer();
-      state_.error.clear();
+      set_state({LifecycleState::Kind::Loading, {}, committed, noop_disposer()});
       err = reload(*target, generation);
     }
     if (err && !result) result = err;
@@ -252,6 +265,11 @@ std::optional<EffectError> Fiber::update(std::optional<Value> config) {
     return std::nullopt;
   }
   if (remove_requested_ || is_disposed()) return std::nullopt;
+  if (pending_load_ || (transition_active_ && spec_.async_apply)) {
+    pending_updates_.push_back(std::move(config));
+    refresh_queued_ = true;
+    return std::nullopt;
+  }
   if (transition_active_) {
     system_->track([this, config] { return update_body(config); });
     return std::nullopt;
@@ -269,12 +287,12 @@ std::optional<EffectError> Fiber::update_body(std::optional<Value> config) {
   updating_ = true;
   std::optional<EffectError> result;
   if (state_.kind == LifecycleState::Kind::Failed) {
-    state_ = LifecycleState{};
+    set_state({});
   }
   if (state_.has_committed()) {
     target_.reset();
     ++target_generation_;
-    state_.kind = LifecycleState::Kind::Unloading;
+    set_state({LifecycleState::Kind::Unloading, {}, state_.committed, state_.dispose});
     result = unload();
   }
   target_.reset();
@@ -286,7 +304,6 @@ std::optional<EffectError> Fiber::update_body(std::optional<Value> config) {
 }
 
 std::optional<EffectError> Fiber::remove() {
-  if (is_disposed()) return remove_result_;
   auto lock = system_->lock_system_try();
   if (!lock.owns_lock()) {
     system_->track([this] { return remove(); });
@@ -294,6 +311,12 @@ std::optional<EffectError> Fiber::remove() {
   }
   if (is_disposed()) return remove_result_;
   if (removing_) return remove_result_;
+  if (pending_load_) {
+    target_.reset();
+    remove_requested_ = true;
+    pending_updates_.clear();
+    return std::nullopt;
+  }
   if (transition_active_) {
     system_->track([this] { return remove_body(); });
     return std::nullopt;
@@ -320,9 +343,8 @@ std::optional<EffectError> Fiber::remove_body() {
   if (!is_disposed() && state_.kind != LifecycleState::Kind::Pending &&
       state_.kind != LifecycleState::Kind::Failed) {
     const LifecycleState previous = state_;
-    state_.kind = LifecycleState::Kind::Unloading;
-    if (!previous.has_committed()) state_.committed = View{};
-    state_.dispose = previous.dispose ? previous.dispose : noop_disposer();
+    set_state({LifecycleState::Kind::Unloading, {}, previous.committed,
+               previous.dispose ? previous.dispose : noop_disposer()});
     own_error = unload();
   } else if (!is_disposed()) {
     release_provided();
@@ -364,28 +386,49 @@ std::optional<EffectError> Fiber::fail_load(EffectError error) {
     failed.error = join_strings(flatten_effect_errors(
         aggregate_effect_error(std::move(all), "fiber load 失败")), "; ");
   }
-  state_ = std::move(failed);
+  set_state(std::move(failed));
+  if (remove_requested_) {
+    auto failure = make_effect_error(state_.error);
+    if (auto cleanup = remove_body()) {
+      return aggregate_effect_error({failure, *cleanup}, "fiber load 失败");
+    }
+    return failure;
+  }
   return std::nullopt;
 }
 
-std::optional<EffectError> Fiber::reload(const View& target, std::uint64_t generation) {
+std::optional<EffectError> Fiber::reload(const View& target, std::uint64_t generation,
+                                        PendingLoad* completed) {
   try {
-    if (loaded_) release_provided();
+    if (!completed && loaded_) release_provided();
     FiberContext ctx(this, node_);
-    Effect source = spec_.apply ? spec_.apply(ctx, spec_.config) : Effect::noop();
-    const auto guard = [this, generation] {
-      return generation == target_generation_ && !remove_requested_;
+    if (!completed && spec_.async_apply) {
+      auto load = std::make_unique<PendingLoad>(PendingLoad{ctx, target, generation, {}});
+      load->source = spec_.async_apply(load->context, spec_.config);
+      if (load->source.wait_for(std::chrono::milliseconds(0)) == std::future_status::deferred) {
+        load->source = std::async(std::launch::async, [source = std::move(load->source)]() mutable {
+          return source.get();
+        });
+      }
+      pending_load_ = std::move(load);
+      return std::nullopt;
+    }
+    Effect source = completed ? completed->source.get()
+                              : spec_.apply ? spec_.apply(ctx, spec_.config) : Effect::noop();
+    const auto guard = [this, generation, completed] {
+      return generation == target_generation_ && (completed || !remove_requested_);
     };
     auto executed = execute_effect(source, guard);
     if (executed.error) throw FiberFailure{*executed.error};
     Disposer dispose = executed.inverse.has_value() ? *executed.inverse : noop_disposer();
+    if (completed && remove_requested_) {
+      set_state({LifecycleState::Kind::Unloading, {}, state_.committed, dispose});
+      return remove_body();
+    }
     if (generation == target_generation_ && !remove_requested_) {
       commit_dependencies(target);
       loaded_ = true;
-      state_.kind = LifecycleState::Kind::Active;
-      state_.committed = target;
-      state_.dispose = dispose;
-      state_.error.clear();
+      set_state({LifecycleState::Kind::Active, {}, target, dispose});
       for (auto& dep : dependencies_) {
         if (dep.second && dep.second->provider) {
           dep.second->provider->finalize_retired_bindings();
@@ -394,10 +437,8 @@ std::optional<EffectError> Fiber::reload(const View& target, std::uint64_t gener
       system_->notify(spec_.provide, realm_);
     } else {
       const LifecycleState previous = state_;
-      state_.kind = LifecycleState::Kind::Unloading;
-      state_.dispose = dispose;
-      state_.committed = previous.has_committed() ? previous.committed : target;
-      state_.error.clear();
+      set_state({LifecycleState::Kind::Unloading, {},
+                 previous.has_committed() ? previous.committed : target, dispose});
       if (auto err = unload()) throw FiberFailure{*err};
     }
     return std::nullopt;
@@ -468,13 +509,11 @@ std::optional<EffectError> Fiber::unload() {
   if (remove_requested_) {
     finalize_disposed();
   } else {
-    state_ = LifecycleState{};
+    set_state({});
     if (target_.has_value()) {
       const View next = *target_;
       const std::uint64_t generation = target_generation_;
-      state_.kind = LifecycleState::Kind::Loading;
-      state_.committed = previous_committed;
-      state_.dispose = noop_disposer();
+      set_state({LifecycleState::Kind::Loading, {}, previous_committed, noop_disposer()});
       (void)reload(next, generation);
     }
   }
@@ -548,8 +587,7 @@ void Fiber::finalize_disposed() {
   if (parent_) parent_->children_.erase(this);
   const auto it = system_->fibers_.find(spec_.uid);
   if (it != system_->fibers_.end() && it->second.get() == this) system_->fibers_.erase(it);
-  state_ = LifecycleState{};
-  state_.kind = LifecycleState::Kind::Disposed;
+  set_state({LifecycleState::Kind::Disposed, {}, {}, {}});
 }
 
 // ---- FiberSystem ----
@@ -640,7 +678,10 @@ ClaimResult FiberSystem::claim(const CoeffectKey& key, Realm realm, Value value,
   binding->impl = impl;
   binding->root_impl = root_impl;
   realm_bindings[key.symbol] = binding;
-  latest_bindings_[realm.id][key.symbol] = binding;
+  {
+    std::lock_guard publish(published_mu_);
+    latest_bindings_[realm.id][key.symbol] = binding;
+  }
   result.binding = binding;
   if (provider->kind() != LifecycleState::Kind::Loading) {
     notify(std::vector<CoeffectKey>{key}, realm);
@@ -665,7 +706,7 @@ void FiberSystem::release(const BindingPtr& binding) {
 }
 
 ImplPtr FiberSystem::committed_for(const CoeffectKey& key, Realm realm) const {
-  const std::lock_guard<std::recursive_mutex> lock(mutex_);
+  std::lock_guard lock(published_mu_);
   const auto realm_it = latest_bindings_.find(realm.id);
   if (realm_it == latest_bindings_.end()) return nullptr;
   const auto it = realm_it->second.find(key.symbol);
@@ -680,13 +721,17 @@ std::uint64_t FiberSystem::revision_of(const CoeffectKey& key, Realm realm) cons
 }
 void FiberSystem::forget(const CoeffectKey& key, Realm realm) {
   const std::lock_guard<std::recursive_mutex> lock(mutex_);
+  std::lock_guard publish(published_mu_);
   const auto realm_it = latest_bindings_.find(realm.id);
   if (realm_it != latest_bindings_.end()) realm_it->second.erase(key.symbol);
 }
 void FiberSystem::dispose_realm(Realm realm) {
   const std::lock_guard<std::recursive_mutex> lock(mutex_);
   bindings_.erase(realm.id);
-  latest_bindings_.erase(realm.id);
+  {
+    std::lock_guard publish(published_mu_);
+    latest_bindings_.erase(realm.id);
+  }
   revisions_.erase(realm.id);
   subscribers_.erase(realm.id);
 }
@@ -808,7 +853,7 @@ void FiberSystem::pump_queue() {
 
 DrainResult FiberSystem::drain(std::uint64_t timeout_ms) {
   DrainResult result;
-  const std::lock_guard<std::recursive_mutex> lock(mutex_);
+  std::unique_lock lock(mutex_);
   if (pumping_) return result;
   const auto deadline = std::chrono::steady_clock::now() +
       std::chrono::milliseconds(static_cast<long long>(timeout_ms));
@@ -821,8 +866,23 @@ DrainResult FiberSystem::drain(std::uint64_t timeout_ms) {
       empty = pending_.empty();
       if (!empty) { op = std::move(pending_.front()); pending_.pop_front(); }
     }
-    if (empty) break;
+    if (empty) {
+      bool waiting = false;
+      for (const auto& [uid, fiber] : fibers_) {
+        if (!fiber->pending_load_) continue;
+        waiting = true;
+        if (fiber->load_ready()) {
+          op = [fiber] { return fiber->refresh(); };
+          break;
+        }
+      }
+      if (!waiting) break;
+    }
     if (std::chrono::steady_clock::now() >= deadline) {
+      if (!empty) {
+        std::lock_guard queue_lock(queue_mu_);
+        pending_.push_front(std::move(op));
+      }
       pumping_ = false;
       std::vector<std::string> unsettled;
       std::vector<std::string> all;
@@ -837,6 +897,14 @@ DrainResult FiberSystem::drain(std::uint64_t timeout_ms) {
       result.error = make_effect_error("FIBER_DRAIN_TIMEOUT: " +
                                        (suffix.empty() ? std::string("unknown pending transition") : suffix));
       return result;
+    }
+    if (!op) {
+      pumping_ = false;
+      lock.unlock();
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      lock.lock();
+      pumping_ = true;
+      continue;
     }
     std::optional<EffectError> err;
     try { err = op(); } catch (const std::exception& e) { err = make_effect_error(e.what()); }
